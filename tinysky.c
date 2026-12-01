@@ -1,8 +1,8 @@
-// bg-thingy: a wallpaper of the real sky, drawn on the CPU, one frame per tick.
+// tinysky: a wallpaper of the real sky, drawn on the CPU, one frame per tick.
 //
-//   bg-thingy LAT LON               run as a Wayland background layer
-//   bg-thingy LAT LON W H EPOCH     write the buffer for a W*H monitor to
-//                                   stdout as PPM
+//   tinysky LAT LON               run as a Wayland background layer
+//   tinysky LAT LON W H EPOCH     write the buffer for a W*H monitor to
+//                                 stdout as PPM
 
 #define _GNU_SOURCE
 #include <math.h>
@@ -665,7 +665,7 @@ static void try_render(struct output *o)
 		h = o->mode_w / DOWN;
 	}
 	size_t size = (size_t)w * h * 4;
-	int fd = memfd_create("bg-thingy", MFD_CLOEXEC);
+	int fd = memfd_create("tinysky", MFD_CLOEXEC);
 	if (fd < 0 || ftruncate(fd, size) < 0)
 		die("memfd");
 	uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -759,7 +759,7 @@ static void output_done(void *data, struct wl_output *wl)
 		o->surface = wl_compositor_create_surface(compositor);
 		o->viewport = wp_viewporter_get_viewport(viewporter, o->surface);
 		o->layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell, o->surface, o->wl,
-		                                                 ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "bg-thingy");
+		                                                 ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "tinysky");
 		zwlr_layer_surface_v1_add_listener(o->layer, &layer_listener, o);
 		zwlr_layer_surface_v1_set_anchor(o->layer, 15); // all four edges
 		zwlr_layer_surface_v1_set_exclusive_zone(o->layer, -1);

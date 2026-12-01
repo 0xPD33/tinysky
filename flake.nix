@@ -1,5 +1,5 @@
 {
-  description = "bg-thingy, a wallpaper that follows the sun and draws one frame per tick";
+  description = "tinysky, a wallpaper that follows the sun and draws one frame per tick";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -9,13 +9,13 @@
       pkgs = nixpkgs.legacyPackages.${system};
     in {
       packages.${system}.default = pkgs.stdenv.mkDerivation {
-        pname = "bg-thingy";
+        pname = "tinysky";
         version = "0.1.0";
         src = ./.;
         nativeBuildInputs = [ pkgs.pkg-config pkgs.wayland-scanner ];
         buildInputs = [ pkgs.wayland pkgs.wayland-protocols pkgs.wlr-protocols ];
         makeFlags = [ "PREFIX=$(out)" ];
-        meta.mainProgram = "bg-thingy";
+        meta.mainProgram = "tinysky";
       };
 
       devShells.${system}.default = pkgs.mkShell {

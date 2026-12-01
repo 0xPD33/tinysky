@@ -10,8 +10,8 @@ xml-layer-shell := $(WLR)/unstable/wlr-layer-shell-unstable-v1.xml
 xml-xdg-shell := $(WP)/stable/xdg-shell/xdg-shell.xml
 xml-viewporter := $(WP)/stable/viewporter/viewporter.xml
 
-bg-thingy: bg-thingy.c stars.h $(PROTOCOLS:=.h) $(PROTOCOLS:=.c)
-	$(CC) $(CFLAGS) -o $@ bg-thingy.c $(PROTOCOLS:=.c) $(shell pkg-config --cflags --libs wayland-client) -lm
+tinysky: tinysky.c stars.h $(PROTOCOLS:=.h) $(PROTOCOLS:=.c)
+	$(CC) $(CFLAGS) -o $@ tinysky.c $(PROTOCOLS:=.c) $(shell pkg-config --cflags --libs wayland-client) -lm
 
 $(PROTOCOLS:=.h): %.h:
 	wayland-scanner client-header $(xml-$*) $@
@@ -19,10 +19,10 @@ $(PROTOCOLS:=.h): %.h:
 $(PROTOCOLS:=.c): %.c:
 	wayland-scanner private-code $(xml-$*) $@
 
-install: bg-thingy
-	install -Dm755 bg-thingy $(DESTDIR)$(PREFIX)/bin/bg-thingy
+install: tinysky
+	install -Dm755 tinysky $(DESTDIR)$(PREFIX)/bin/tinysky
 
 clean:
-	rm -f bg-thingy $(PROTOCOLS:=.h) $(PROTOCOLS:=.c)
+	rm -f tinysky $(PROTOCOLS:=.h) $(PROTOCOLS:=.c)
 
 .PHONY: install clean
