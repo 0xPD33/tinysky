@@ -141,3 +141,7 @@ On a Ryzen 9 9950X3D, one frame for a 4K monitor takes about 2.0 ms by day and
 
 The star table comes from the Yale Bright Star Catalogue, 5th revised edition
 (Hoffleit and Warren, 1991).
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
