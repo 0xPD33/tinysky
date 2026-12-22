@@ -21,92 +21,79 @@
 #include "stars.h"
 #include "viewporter.h"
 
-// glibc has AVX2 versions of these two in libmvec. math.h declares them only
-// under -ffast-math. With this attribute gcc calls them from a vector loop.
-float powf(float, float) __attribute__((simd("notinbranch")));
-float expf(float) __attribute__((simd("notinbranch")));
-
 // Seconds between frames. The sky turns 0.04 degrees in this time, which is
 // less than one buffer pixel, so the stars do not jump.
 #define TICK_S 10
-#define CELL 8         // pixels per cell of the coarse colour grid
-#define DITHER 128     // side of the dither tile; a multiple of CELL
+#define CELL_W 8       // pixels per cell of the coarse colour grid; far clouds are
+#define CELL_H 4       // wide and flat, so the cells are too
+#define DITHER 64      // side of the dither tile
 // Screen pixels per buffer pixel. The compositor scales the buffer up. At 1 a
 // 4K frame stalls niri for 4 ms, at 2 for 1.5 ms, and only detail finer than
 // 2 pixels is lost.
 #define DOWN 2
 #define FOV 190.0      // degrees of horizon across the whole desktop
 #define BANDS 60       // bands of declination that hold the faint stars
-#define DUST 20        // faint star candidates in each cell of a band
-#define DRIFT_S 5400.0 // seconds per noise unit of cloud change
+#define DUST 32        // most faint stars in one cell of a band
+#define SPILL 32       // bytes that render may write past the last pixel
 #define DEG 57.29578f
 
 static double lat, lon;
 
-// ------------------------------------------------------------------ noise --
+// ------------------------------------------------------------------ maths --
 
-static float lattice(int x, int y, int z)
+// Eight grid nodes at a time. The compiler lowers these to what the CPU has.
+typedef float vf __attribute__((vector_size(32)));
+typedef int32_t vi __attribute__((vector_size(32)));
+typedef uint32_t vu __attribute__((vector_size(32)));
+typedef int64_t vl __attribute__((vector_size(32)));
+typedef uint16_t vs __attribute__((vector_size(32)));
+#define LANES 8
+
+// The four bytes of a pixel: blue, green, red, and how much starlight gets
+// through. The compositor ignores the last one.
+typedef uint8_t bytes __attribute__((vector_size(4)));
+typedef uint8_t bytes8 __attribute__((vector_size(32), aligned(4))); // eight pixels
+typedef float colour __attribute__((vector_size(16)));
+
+static inline int any(vi m)
 {
-	uint32_t h = (uint32_t)x * 0x8da6b343u ^ (uint32_t)y * 0xd8163841u ^ (uint32_t)z * 0xcb1ab31fu;
-	h ^= h >> 15;
-	h *= 0x2c1b3c6du;
-	h ^= h >> 12;
-	h *= 0x297a2d39u;
-	h ^= h >> 15;
-	return (h >> 8) * (1.0f / 16777216.0f);
+	vl q = (vl)m;
+	return (q[0] | q[1] | q[2] | q[3]) != 0;
 }
 
-static float fade(float t)
+static inline vf vmax(vf a, vf b)
 {
-	return t * t * t * (t * (t * 6 - 15) + 10);
+	vi m = a > b;
+	return (vf)(((vi)a & m) | ((vi)b & ~m));
 }
 
-// Value noise in [0, 1) at (xi + x, y, zi + z). The caller gives fz, the faded
-// z. The code has no loop and no array, so that gcc can vectorise a loop of
-// calls.
-static inline __attribute__((always_inline)) float noise_at(int xi, double x, float y, int zi, float fz)
+static inline vf vclamp(vf x)
 {
-	double xf = floor(x);
-	int yi = (int)floorf(y);
-	xi += (int)xf;
-	float fx = fade((float)(x - xf)), fy = fade(y - yi);
-	float a = lattice(xi, yi, zi), b = lattice(xi + 1, yi, zi);
-	float c = lattice(xi, yi + 1, zi), d = lattice(xi + 1, yi + 1, zi);
-	a += (b - a) * fx;
-	c += (d - c) * fx;
-	float near = a + (c - a) * fy;
-	a = lattice(xi, yi, zi + 1), b = lattice(xi + 1, yi, zi + 1);
-	c = lattice(xi, yi + 1, zi + 1), d = lattice(xi + 1, yi + 1, zi + 1);
-	a += (b - a) * fx;
-	c += (d - c) * fx;
-	return near + (a + (c - a) * fy - near) * fz;
+	return -vmax(-vmax(x, (vf){ 0 }), (vf){ 0 } - 1);
 }
 
-// x and z are double: they carry the Unix time.
-static inline __attribute__((always_inline)) float noise(double x, float y, double z)
+static inline vf vsmooth(float a, float b, vf x)
 {
-	double xf = floor(x), zf = floor(z);
-	return noise_at((int)xf, x - xf, y, (int)zf, fade((float)(z - zf)));
+	x = vclamp((x - a) * (1 / (b - a)));
+	return x * x * (3 - 2 * x);
 }
 
-// Three octaves of noise at (x[i] + tx, y[i], tz) for a row of n points. tx
-// and tz carry the Unix time. Their whole parts leave the loop here, so that
-// the loop works on small numbers.
-static void fbm_row(int n, const float *x, const float *y, double tx, double tz, float *out)
+// gcc and clang turn these two loops into one instruction each.
+static inline vf vsqrt(vf x)
 {
-	double x1 = floor(tx), x2 = floor(tx * 2), x4 = floor(tx * 4);
-	double z1 = floor(tz), z2 = floor(tz * 2), z4 = floor(tz * 4);
-	double f1 = tx - x1, f2 = tx * 2 - x2, f4 = tx * 4 - x4;
-	float g1 = fade((float)(tz - z1)), g2 = fade((float)(tz * 2 - z2)), g4 = fade((float)(tz * 4 - z4));
-	for (int i = 0; i < n; i++) {
-		float a = noise_at((int)x1, x[i] + f1, y[i], (int)z1, g1);
-		float b = noise_at((int)x2, x[i] * 2 + f2, y[i] * 2, (int)z2, g2);
-		float c = noise_at((int)x4, x[i] * 4 + f4, y[i] * 4, (int)z4, g4);
-		out[i] = (a * 4 + b * 2 + c) / 7;
-	}
+	for (int i = 0; i < LANES; i++)
+		x[i] = sqrtf(x[i]);
+	return x;
 }
 
-// fminf and fmaxf are library calls, which also stop loops from vectorising.
+static inline vf vfloor(vf x)
+{
+	for (int i = 0; i < LANES; i++)
+		x[i] = floorf(x[i]);
+	return x;
+}
+
+// fminf and fmaxf are library calls.
 static float minf(float a, float b)
 {
 	return a < b ? a : b;
@@ -119,7 +106,7 @@ static float maxf(float a, float b)
 
 static float clampf(float x, float a, float b)
 {
-	return x < a ? a : x > b ? b : x;
+	return minf(maxf(x, a), b);
 }
 
 static float smooth(float a, float b, float x)
@@ -133,18 +120,63 @@ static float dot(const float a[3], const float b[3])
 	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
-// -------------------------------------------------------------------- sky --
+// How much of a pattern the grid can hold. size is the step between two nodes,
+// in units of the pattern. A coarser step shows the cells, not the pattern.
+static float keep(float size)
+{
+	return smooth(0.6f, 0.22f, size);
+}
 
-// North pole and centre of the galaxy, as equatorial unit vectors.
-static const float galaxy_pole[3] = { -0.8676661f, -0.1980764f, 0.4559838f };
-static const float galaxy_centre[3] = { -0.0548755f, -0.8734371f, -0.4838350f };
+static uint32_t hash(uint32_t h)
+{
+	h ^= h >> 15;
+	h *= 0x2c1b3c6du;
+	h ^= h >> 12;
+	h *= 0x297a2d39u;
+	return h ^ h >> 15;
+}
+
+// A sine made of two parabolas. A full turn is 2^32, so angles wrap for free.
+static inline vf wave(vu turn)
+{
+	vf a = __builtin_convertvector((vi)turn, vf) * 0x1p-32f;
+	return a * (8 - 16 * (vf)((vi)a & 0x7fffffff));
+}
+
+static inline vf corner(vu h, uint32_t turn, vf x, vf y)
+{
+	h = (h ^ h >> 15) * 0x2c1b3c6du + turn; // only the high bits need to be random
+	return wave(h) * x + wave(h + (1u << 30)) * y;
+}
+
+// Gradient noise in about [-0.7, 0.7]. The gradients rotate with turn, so the
+// pattern changes shape in place. It repeats every 256 units of x.
+static inline vf noise(vf x, vf y, uint32_t turn)
+{
+	const uint32_t kx = 0x8d000000u, ky = 0xd8163841u;
+	vf xf = vfloor(x), yf = vfloor(y);
+	vu h = (vu)__builtin_convertvector(xf, vi) * kx + (vu)__builtin_convertvector(yf, vi) * ky;
+	x -= xf;
+	y -= yf;
+	vf u = x * x * x * (x * (x * 6 - 15) + 10), v = y * y * y * (y * (y * 6 - 15) + 10);
+	vf a = corner(h, turn, x, y), b = corner(h + kx, turn, x - 1, y);
+	vf c = corner(h + ky, turn, x, y - 1), d = corner(h + kx + ky, turn, x - 1, y - 1);
+	a += (b - a) * u;
+	c += (d - c) * u;
+	return a + (c - a) * v;
+}
+
+// -------------------------------------------------------------------- sky --
 
 struct sky {
 	// Turns an equatorial unit vector into right, forward, up for a viewer
 	// who faces the equator.
 	float rot[3][3];
-	float sun[3], moon[3]; // right, forward, up
 	float elongation;      // angle between sun and moon, radians
+	float sun_az, sun_alt, moon_az, moon_alt; // degrees; azimuth is from the view direction
+	float zenith[3], horizon[3], glow[3], cloud[3]; // linear light: blue, green, red
+	float night;           // 0 in daylight, 1 when the stars are out
+	float moonlight;
 };
 
 static void rotate(const float m[3][3], const float v[3], float out[3])
@@ -181,18 +213,22 @@ static void look(double t, struct sky *s)
 	float rot[3][3] = { { f * sn, -f * cl, 0 }, { f * cl * sp, f * sn * sp, -f * cp }, { cl * cp, sn * cp, sp } };
 	memcpy(s->rot, rot, sizeof rot);
 
-	float se[3], me[3];
+	float se[3], me[3], sun[3], moon[3];
 	ecliptic(sl, 0, eps, se);
 	ecliptic(ml, mb, eps, me);
 	s->elongation = acosf(clampf(dot(se, me), -1, 1));
-	rotate(s->rot, se, s->sun);
-	rotate(s->rot, me, s->moon);
+	rotate(s->rot, se, sun);
+	rotate(s->rot, me, moon);
 	// The moon is 60.3 Earth radii away, so the viewer sees it lower than
 	// the centre of the Earth does.
-	s->moon[2] -= 1 / 60.3f;
-	float len = sqrtf(dot(s->moon, s->moon));
+	moon[2] -= 1 / 60.3f;
+	float len = sqrtf(dot(moon, moon));
 	for (int i = 0; i < 3; i++)
-		s->moon[i] /= len;
+		moon[i] /= len;
+	s->sun_az = atan2f(sun[0], sun[1]) * DEG;
+	s->sun_alt = asinf(sun[2]) * DEG;
+	s->moon_az = atan2f(moon[0], moon[1]) * DEG;
+	s->moon_alt = asinf(moon[2]) * DEG;
 }
 
 // Colours by sun altitude. glow is light added toward the sun.
@@ -200,410 +236,366 @@ static const struct {
 	float alt;
 	uint32_t zenith, horizon, glow, cloud;
 } keys[] = {
-	{ -18, 0x060a1e, 0x1a2850, 0x000000, 0x222a44 }, // night
-	{ -10, 0x081030, 0x20306a, 0x1a1830, 0x262e52 }, // blue hour
-	{ -5, 0x0e1838, 0x3e4478, 0x9a4a48, 0x4a4060 },
-	{ -1, 0x1a2a58, 0x7a6488, 0xf07038, 0xb46a6a },  // sunrise and sunset
-	{ 3, 0x2a4a80, 0xa8a0a8, 0xf0a050, 0xf0b088 },   // golden hour
-	{ 10, 0x2c5a98, 0x9cbcd8, 0x9a9070, 0xf0ece8 },
-	{ 40, 0x28589c, 0x8cb4d8, 0x607080, 0xffffff },  // midday
+	{ -18, 0x050918, 0x16213f, 0x000000, 0x1a2136 }, // night
+	{ -10, 0x081032, 0x1f2f68, 0x201a34, 0x262e52 }, // blue hour
+	{ -5, 0x0e1840, 0x443f74, 0xa8503c, 0x6a4a66 },
+	{ -1, 0x1a2c60, 0x86647e, 0xf87830, 0xf08468 },  // sunrise and sunset
+	{ 3, 0x264a86, 0xb8a8a4, 0xf8a848, 0xffc890 },   // golden hour
+	{ 10, 0x2456a0, 0xa6c4dc, 0x9c9c98, 0xfff0dc },
+	{ 40, 0x1e54a6, 0xa2c8e6, 0x6c7c8c, 0xffffff },  // midday
 };
 #define NKEYS (int)(sizeof keys / sizeof *keys)
 
-// One frame's light, in linear colour.
-struct light {
-	struct sky sky;
-	float zenith[3], horizon[3], glow[3], cloud[3];
-	float sunaz, sunalt; // degrees; azimuth is from the view direction
-	float night;         // 0 in daylight, 1 when the stars are out
-	float moonlight;
-};
-
+// Squares and square roots stand in for the sRGB curve.
 static void mix_hex(uint32_t a, uint32_t b, float f, float out[3])
 {
 	for (int c = 0; c < 3; c++) {
-		float x = powf(((a >> (16 - 8 * c)) & 255) / 255.0f, 2.2f);
-		float y = powf(((b >> (16 - 8 * c)) & 255) / 255.0f, 2.2f);
-		out[c] = x + (y - x) * f;
+		float x = (a >> 8 * c & 255) / 255.0f, y = (b >> 8 * c & 255) / 255.0f;
+		out[c] = x * x + (y * y - x * x) * f;
 	}
 }
 
-static void light_at(double t, struct light *l)
+static void light_at(double t, struct sky *s)
 {
-	look(t, &l->sky);
-	l->sunaz = atan2f(l->sky.sun[0], l->sky.sun[1]) * DEG;
-	l->sunalt = asinf(l->sky.sun[2]) * DEG;
+	look(t, s);
 	int i = 0;
-	while (i < NKEYS - 2 && l->sunalt > keys[i + 1].alt)
+	while (i < NKEYS - 2 && s->sun_alt > keys[i + 1].alt)
 		i++;
-	float f = clampf((l->sunalt - keys[i].alt) / (keys[i + 1].alt - keys[i].alt), 0, 1);
-	mix_hex(keys[i].zenith, keys[i + 1].zenith, f, l->zenith);
-	mix_hex(keys[i].horizon, keys[i + 1].horizon, f, l->horizon);
-	mix_hex(keys[i].glow, keys[i + 1].glow, f, l->glow);
-	mix_hex(keys[i].cloud, keys[i + 1].cloud, f, l->cloud);
-	l->night = smooth(-4, -14, l->sunalt);
-	float lit = (1 - cosf(l->sky.elongation)) / 2;
-	l->moonlight = lit * smooth(-2, 15, asinf(l->sky.moon[2]) * DEG) * l->night;
+	float f = clampf((s->sun_alt - keys[i].alt) / (keys[i + 1].alt - keys[i].alt), 0, 1);
+	mix_hex(keys[i].zenith, keys[i + 1].zenith, f, s->zenith);
+	mix_hex(keys[i].horizon, keys[i + 1].horizon, f, s->horizon);
+	mix_hex(keys[i].glow, keys[i + 1].glow, f, s->glow);
+	mix_hex(keys[i].cloud, keys[i + 1].cloud, f, s->cloud);
+	s->night = smooth(-4, -14, s->sun_alt);
+	s->moonlight = (1 - cosf(s->elongation)) / 2 * smooth(-2, 15, s->moon_alt) * s->night;
 }
 
-// A grid column and a grid row. The angles are in degrees. The sky grid needs
-// their sines and cosines at every node, so each is worked out once.
-struct heading {
-	float az, sin, cos;
-};
-
-struct height {
-	float alt, sin, cos;
-	float thin; // how much of the horizon colour shows
-};
-
-static struct height height_at(float alt)
+// Brightness of the Milky Way toward an equatorial unit vector. The noise runs
+// on a stereographic map of the sphere, which has no seam and keeps its grain
+// round.
+static vf galaxy(vf x, vf y, vf z)
 {
-	return (struct height){ alt, sinf(alt / DEG), cosf(alt / DEG), expf(-maxf(alt, 0) / 9) };
+	vf b = -0.8676661f * x - 0.1980764f * y + 0.4559838f * z; // toward the north pole of the galaxy
+	vf c = -0.0548755f * x - 0.8734371f * y - 0.4838350f * z; // toward its centre
+	vf d = 0.4941096f * x - 0.4448296f * y + 0.7469822f * z;
+	vf core = vmax(c, (vf){ 0 });
+	core *= core;
+	vf wide = b / (0.13f + 0.1f * core), band = 1 / (1 + wide * wide);
+	band *= band;
+	if (!any(band > 0.01f))
+		return (vf){ 0 };
+	vf k = 4 / (1.05f + b), u = c * k, v = d * k;
+	vf n = noise(u, v, 0) + 0.6f * noise(u * 2, v * 2, 0) + 0.4f * noise(u * 5, v * 5, 0);
+	vf lane = (b - 0.02f + 0.07f * n) / 0.045f; // dust in front of the stars
+	return band * (0.35f + 0.65f * core) * vmax(1 + 0.9f * n, (vf){ 0 }) * (1 - (0.35f + 0.5f * core) / (1 + lane * lane));
 }
 
-// Clear-sky colour in a direction. Returns how near the direction is to the
-// sun, from 0 to 1.
-static float sky_colour(const struct light *l, const struct heading *a, const struct height *e, float lin[3])
+// The coarse grid, one row at a time.
+struct grid {
+	int n;                 // vectors in a row
+	vf *sine, *cosine;     // of the azimuth
+	vf *sun2, *moon2;      // squared azimuth from the sun and the moon, in degrees
+	vf *across, *along;    // direction of the sun, seen from a cloud
+	vf *veil, *old;        // cloud density in this row and the row above
+	float far;             // distance to the clouds in the row above
+	float drift, gap;
+	uint32_t turn;
+};
+
+// Draws one row of grid nodes. A node has 4 levels with 3 fraction bits: blue,
+// green, red, and how much starlight gets through. size is the height of the
+// frame and pitch is the width of a cell, both in degrees.
+static void sky_row(const struct sky *s, struct grid *g, float alt, float size, float pitch, vl *node)
 {
-	float da = a->az - l->sunaz, db = e->alt - l->sunalt;
-	if (da > 180)
-		da -= 360;
-	else if (da < -180)
-		da += 360;
-	float lobe = 1 / (1 + da * da / 900 + db * db / 100);
-	lobe *= sqrtf(lobe);
-	for (int c = 0; c < 3; c++)
-		lin[c] = l->zenith[c] + (l->horizon[c] - l->zenith[c]) * e->thin + l->glow[c] * lobe;
-	if (l->night > 0) {
-		static const float moon_tint[3] = { 0.0012f, 0.0016f, 0.0026f }, milk[3] = { 0.0058f, 0.0062f, 0.0078f };
-		float d[3] = { e->cos * a->sin, e->cos * a->cos, e->sin }, q[3];
-		for (int i = 0; i < 3; i++)
-			q[i] = l->sky.rot[0][i] * d[0] + l->sky.rot[1][i] * d[1] + l->sky.rot[2][i] * d[2];
-		float b = dot(q, galaxy_pole);
-		float band = expf(-b * b / 0.03f) * (0.45f + 0.55f * maxf(0, dot(q, galaxy_centre))) *
-		             (0.4f + 1.2f * noise(q[0] * 6, q[1] * 6, q[2] * 6));
-		band *= l->night * smooth(0, 12, e->alt);
-		for (int c = 0; c < 3; c++)
-			lin[c] += milk[c] * band + moon_tint[c] * l->moonlight;
+	static const float moon_col[3] = { 0.0026f, 0.0016f, 0.0012f }, milk_col[3] = { 0.070f, 0.052f, 0.047f };
+	float up = sinf(alt / DEG), flat = cosf(alt / DEG), depth = maxf(up, 0) + 0.12f;
+	float ds = (alt - s->sun_alt) * (alt - s->sun_alt), dm = (alt - s->moon_alt) * (alt - s->moon_alt);
+	float sun_size = 1 / (size * size * 0.0014f), moon_size = 1 / (size * size * 0.0013f);
+	float high = smooth(0, 14, s->sun_alt), sun_col[3] = { 0.05f + 0.43f * high, 0.21f + 0.36f * high, 0.6f };
+	float red = 0.65f * (1 - high); // how much blue the low sun takes out of the sky around it
+	float full = 0.025f * (1 - cosf(s->elongation)) * (0.2f + 0.8f * s->night);
+	float thin = expf(-maxf(alt, 0) / 13), milky = smooth(0.6f, 1, s->night) * smooth(0, 16, alt) * (1 - 0.7f * s->moonlight);
+
+	// The clouds lie on a flat deck. pace is the longest step between nodes on
+	// the deck. across and along turn differences between nodes into the slope.
+	float far = 2.3f * flat / depth, pace = pitch / DEG * maxf(far, 1.15f / (depth * depth));
+	float f2 = 0.5f * keep(2 * pace), f4 = 0.22f * keep(4 * pace), f9 = 0.09f * keep(9 * pace);
+	float across = 0.09f * DEG / (copysignf(maxf(fabsf(far), 0.02f), far) * pitch), along = 0.09f / (far - g->far + 1e-6f);
+	float most = keep(pace) * smooth(-3, 20, alt) * (0.85f - 0.55f * s->night);
+	vf *veil = g->old;
+	g->old = g->veil;
+	g->veil = veil;
+	g->far = far;
+
+	vf before = { 0 };
+	for (int i = 0; i < g->n; i++) {
+		vf x = far * g->sine[i] + g->drift, y = far * g->cosine[i];
+		vf gap = g->gap + 0.35f * noise(x / 3, y / 3, g->turn), cover = { 0 }, day = { 0 };
+		veil[i] = noise(x * 0.8f, y, g->turn) + f2 * noise(x * 1.6f + y * 1.2f, y * 1.6f - x * 1.2f, g->turn * 2) - gap;
+		// The other octaves only matter where they can open a cloud. They
+		// feather it, but the light follows the smooth shape without them.
+		if (any(veil[i] > -0.35f)) {
+			vf left = __builtin_shufflevector(before, veil[i], 7, 8, 9, 10, 11, 12, 13, 14);
+			vf slope = (veil[i] - left) * across * g->across[i] + (veil[i] - g->old[i]) * along * g->along[i];
+			x += veil[i] * 0.15f;
+			vf thick = veil[i] + f4 * noise(x * 4, y * 4, g->turn * 3) + f9 * noise(x * 7 - y * 5, y * 7 + x * 5, g->turn * 5);
+			cover = vsmooth(-0.2f, 0.6f, thick) * most;
+			day = vclamp(0.95f - 2.2f * slope - 0.45f * vsmooth(0.1f, 1, thick));
+		}
+		before = veil[i];
+		vf lobe = 1 / (1 + g->sun2[i] / 900 + ds / 100), halo = 1 / (1 + (g->sun2[i] + ds) * sun_size);
+		vf moon = 1 / (1 + (g->moon2[i] + dm) * moon_size), milk = { 0 };
+		lobe *= vsqrt(lobe);
+		halo *= halo;
+		moon *= moon * full;
+		if (milky > 0) {
+			const float (*r)[3] = s->rot;
+			vf a = flat * g->sine[i], b = flat * g->cosine[i];
+			milk = milky * galaxy(r[0][0] * a + r[1][0] * b + r[2][0] * up, r[0][1] * a + r[1][1] * b + r[2][1] * up,
+			                      r[0][2] * a + r[1][2] * b + r[2][2] * up);
+		}
+		vu level[4];
+		for (int c = 0; c < 3; c++) {
+			vf glow = s->glow[c] * lobe;
+			vf sky = (s->zenith[c] + (s->horizon[c] - s->zenith[c]) * thin) * (1 - red * lobe) + glow + milk_col[c] * milk + sun_col[c] * halo + moon;
+			vf lit = s->cloud[c] + glow * 0.5f, dark = (s->zenith[c] + s->horizon[c]) * 0.3f + lit * 0.25f;
+			sky += (dark + (lit - dark) * day - sky) * cover + moon_col[c] * s->moonlight * (1 + 2 * cover);
+			level[c] = (vu)__builtin_convertvector(16 + 2008 * vsqrt(vclamp(sky)), vi); // headroom for the dither
+		}
+		level[3] = (vu)__builtin_convertvector(16 + 2008 * (1 - cover) * (1 - cover), vi);
+		vu lo = level[0] | level[1] << 16, hi = level[2] | level[3] << 16;
+		node[2 * i] = (vl)__builtin_shufflevector(lo, hi, 0, 8, 1, 9, 2, 10, 3, 11);
+		node[2 * i + 1] = (vl)__builtin_shufflevector(lo, hi, 4, 12, 5, 13, 6, 14, 7, 15);
 	}
-	return lobe;
-}
-
-static float encode(float lin)
-{
-	return 2 + powf(clampf(lin, 0, 1), 1 / 2.2f) * 251; // headroom for the dither
 }
 
 // ---------------------------------------------------------------- drawing --
 
 struct canvas {
-	uint32_t *px;
+	bytes *px;
 	int w, h;
-	float left;        // column of the left edge, counted from the desktop centre
-	float hor;         // row of the horizon: the bottom edge of the frame
-	float dpp;         // degrees per pixel
-	const float *cloud; // cloud cover at each grid node
-	int gw;
-	float moon_x, moon_y, moon_r;
-	const struct light *light;
+	float left; // column of the left edge, counted from the desktop centre
+	float dpp;  // degrees per pixel
+	const struct sky *sky;
 };
 
-static void add(uint32_t *p, float level, const float tint[3])
+static void add(bytes *p, colour light)
 {
-	uint32_t out = 0;
-	for (int c = 0; c < 3; c++) {
-		uint32_t v = ((*p >> (16 - 8 * c)) & 255) + (uint32_t)(level * tint[c]);
-		out |= (v > 255 ? 255 : v) << (16 - 8 * c);
+	light += __builtin_convertvector(*p, colour);
+	for (int i = 0; i < 4; i++)
+		light[i] = minf(light[i], 255);
+	*p = __builtin_convertvector(light, bytes);
+}
+
+// Finds the pixel of a unit vector. margin is in degrees. Returns 0 when the
+// vector is out of the frame, and -1 when it is behind the viewer: a frame that
+// is taller than 90 degrees goes on past the zenith.
+static int place(const struct canvas *c, const float v[3], float margin, float *x, float *y)
+{
+	float az = atan2f(v[0], v[1]) * DEG, alt = asinf(clampf(v[2], -1, 1)) * DEG;
+	float my = margin / c->dpp, mx = my / sqrtf(maxf(1 - v[2] * v[2], 1e-4f));
+	for (int side = 1; side >= -1; side -= 2) {
+		*x = az / c->dpp - c->left;
+		*y = c->h - alt / c->dpp;
+		if (*x >= -mx && *x < c->w + mx && *y >= -my && *y < c->h + my)
+			return side;
+		az -= copysignf(180, az);
+		alt = 180 - alt;
 	}
-	*p = out;
+	return 0;
 }
 
-// Brightness of a star in a clear sky. Bright stars come out first in
-// twilight.
-static float star_level(float mag, float night)
+// Draws one star. shine is its level in a dark sky. Bright stars come out first
+// in twilight. warm is its colour, from 0 for blue to 1 for red.
+static void star(const struct canvas *c, float x, float y, float shine, float warm)
 {
-	return 900 * powf(10, -0.2f * mag) * night - (1 - night) * 60;
-}
-
-// Draws one star, given as an equatorial unit vector. bv is its B-V colour.
-static void star(const struct canvas *c, const float e[3], float mag, float bv)
-{
-	float v[3];
-	rotate(c->light->sky.rot, e, v);
-	if (v[2] <= 0 || v[1] < -0.1f)
-		return;
-	// Haze and cloud only dim a star, so one that is too faint stops here.
-	float level = star_level(mag, c->light->night);
-	if (level < 1)
-		return;
-	float alt = asinf(v[2]) * DEG;
-	float x = atan2f(v[0], v[1]) * DEG / c->dpp - c->left, y = c->hor - alt / c->dpp;
-	if (x < 0 || x >= c->w - 1 || y < 0 || y >= c->h - 1)
+	float night = c->sky->night, level = shine * night - (1 - night) * 60;
+	if (!(level >= 1 && x >= 0 && x < c->w - 1 && y >= 0 && y < c->h - 1))
 		return;
 	int xi = x, yi = y;
-	float dx = x - c->moon_x, dy = y - c->moon_y;
-	if (dx * dx + dy * dy < c->moon_r * c->moon_r)
-		return;
-	float cloud = c->cloud[(yi / CELL + 1) * c->gw + xi / CELL + 1];
-	level *= smooth(-0.5f, 10, alt) * (1 - cloud) * (1 - cloud);
+	bytes *p = c->px + (size_t)yi * c->w + xi;
+	level *= (*p)[3] / 253.0f * smooth(-0.5f, 10, (c->h - y) * c->dpp); // cloud and haze
 	if (level < 1)
 		return;
-	float warm = clampf((bv + 0.3f) / 1.9f, 0, 1);
-	float tint[3] = { 0.70f + 0.30f * smooth(0, 0.35f, warm), 0.80f + 0.20f * smooth(0, 0.35f, warm) - 0.18f * smooth(0.35f, 1, warm),
-		          1 - 0.40f * smooth(0.35f, 1, warm) };
-	if (mag >= 3) {
+	float cold = smooth(0.35f, 0, warm), red = smooth(0.35f, 1, warm);
+	colour tint = { 1 - 0.4f * red, 1 - 0.2f * cold - 0.18f * red, 1 - 0.3f * cold };
+	if (shine < 230) {
 		float fx = x - xi, fy = y - yi;
-		uint32_t *p = c->px + (size_t)yi * c->w + xi;
-		add(p, level * (1 - fx) * (1 - fy), tint);
-		add(p + 1, level * fx * (1 - fy), tint);
-		add(p + c->w, level * (1 - fx) * fy, tint);
-		add(p + c->w + 1, level * fx * fy, tint);
+		tint *= level;
+		add(p, tint * (1 - fx) * (1 - fy));
+		add(p + 1, tint * fx * (1 - fy));
+		add(p + c->w, tint * (1 - fx) * fy);
+		add(p + c->w + 1, tint * fx * fy);
 		return;
 	}
-	float sigma = 0.7f + 0.2f * (3 - mag);
-	int r = (int)(sigma * 2.5f) + 1;
+	tint *= minf(level, 255);
+	float sigma = 0.6f + shine / 1100;
+	int r = (int)(sigma * 3) + 1;
 	for (int j = yi - r; j <= yi + r; j++)
-		for (int i = xi - r; i <= xi + r; i++) {
-			if (i < 0 || i >= c->w || j < 0 || j >= c->h)
-				continue;
-			float d2 = (i - x) * (i - x) + (j - y) * (j - y);
-			add(c->px + (size_t)j * c->w + i, minf(level, 255) * expf(-d2 / (2 * sigma * sigma)), tint);
-		}
+		for (int i = xi - r; i <= xi + r; i++)
+			if (i >= 0 && i < c->w && j >= 0 && j < c->h) {
+				float d2 = (i - x) * (i - x) + (j - y) * (j - y);
+				add(c->px + (size_t)j * c->w + i, tint * expf(-d2 / (2 * sigma * sigma)));
+			}
 }
 
 static void stars_over(const struct canvas *c)
 {
+	float v[3], x, y;
 	for (size_t i = 0; i < sizeof stars / sizeof *stars; i++) {
 		float ra = stars[i].ra * (float)(2 * M_PI / 65536), dec = stars[i].dec * (float)(M_PI / 2 / 32767);
 		float e[3] = { cosf(dec) * cosf(ra), cosf(dec) * sinf(ra), sinf(dec) };
-		star(c, e, stars[i].mag / 20.0f, stars[i].bv / 50.0f);
+		rotate(c->sky->rot, e, v);
+		if (v[2] > 0 && place(c, v, 0, &x, &y))
+			star(c, x, y, 900 * powf(10, -0.01f * stars[i].mag), (stars[i].bv / 50.0f + 0.3f) / 1.9f);
 	}
 
 	// Faint stars are not in the table. They come from a hash, crowd toward
-	// the plane of the galaxy, and turn with the real ones. The sphere is cut
-	// into cells of about 3 by 3 degrees with DUST candidates each, so that
-	// only the cells in view cost time.
-	if (star_level(5, c->light->night) < 1)
+	// the bright parts of the Milky Way, and turn with the real stars. The
+	// sphere is cut into cells of about 3 by 3 degrees, so that only the
+	// cells in view cost time. A cell is flat on the screen.
+	if (c->sky->night < 0.42f)
 		return;
-	// The galaxy test of a candidate never changes, so each cell keeps the
-	// result as one bit per candidate. Bit 31 marks a cell with a result.
-	static uint32_t passed[BANDS * (2 * BANDS + 1)];
-	_Static_assert(DUST < 31, "one bit per candidate");
-	float az0 = c->left * c->dpp, az1 = (c->left + c->w) * c->dpp, alt1 = c->hor * c->dpp;
-	for (int band = 0, first = 0; band < BANDS; band++) {
-		float dec0 = (float)M_PI / BANDS * band - (float)M_PI / 2, mid = dec0 + (float)M_PI / BANDS / 2;
-		int cells = (int)(2 * BANDS * cosf(mid)) + 1;
+	const float side = (float)M_PI / BANDS;
+	for (int band = 0; band < BANDS; band++) {
+		float dec = side * (band + 0.5f) - (float)M_PI / 2, cd = cosf(dec), sd = sinf(dec);
+		int cells = (int)(2 * BANDS * cd) + 1;
 		for (int cell = 0; cell < cells; cell++) {
-			float ra0 = (float)(2 * M_PI) / cells * cell, ra = ra0 + (float)M_PI / cells;
-			float e[3] = { cosf(mid) * cosf(ra), cosf(mid) * sinf(ra), sinf(mid) }, v[3];
-			rotate(c->light->sky.rot, e, v);
-			// A cell reaches at most 2.5 degrees from its centre.
-			if (v[2] < -0.044f)
+			float ra = (float)(2 * M_PI) / cells * cell, cr = cosf(ra), sr = sinf(ra);
+			float e[3] = { cd * cr, cd * sr, sd }, east[3] = { -sr, cr, 0 }, north[3] = { -sd * cr, -sd * sr, cd };
+			rotate(c->sky->rot, e, v);
+			int face = v[2] < -0.04f ? 0 : place(c, v, 2.5f, &x, &y);
+			if (!face)
 				continue;
-			float alt = asinf(v[2]) * DEG, az = atan2f(v[0], v[1]) * DEG, wide = 2.5f / maxf(cosf(alt / DEG), 0.05f);
-			if (alt > alt1 + 2.5f || az < az0 - wide || az > az1 + wide)
-				continue;
-			uint32_t *pass = &passed[first + cell], known = *pass >> 31;
-			for (int i = 0; i < DUST; i++) {
-				if (known && !(*pass >> i & 1))
-					continue;
-				int id = band * 512 + cell;
-				float dec = dec0 + (float)M_PI / BANDS * lattice(id, i, 1);
-				ra = ra0 + (float)(2 * M_PI) / cells * lattice(id, i, 2);
-				float d[3] = { cosf(dec) * cosf(ra), cosf(dec) * sinf(ra), sinf(dec) };
-				if (!known) {
-					float b = dot(d, galaxy_pole);
-					if (lattice(id, i, 3) > 0.25f + 0.75f * expf(-b * b / 0.02f))
-						continue;
-					*pass |= 1u << i;
-				}
-				star(c, d, maxf(5, 8.4f + 2.2f * log10f(lattice(id, i, 4) + 1e-4f)), lattice(id, i, 5) * 1.4f - 0.2f);
+			float ve[3], vn[3], flat = maxf(1 - v[2] * v[2], 1e-4f), k = side * DEG / c->dpp;
+			rotate(c->sky->rot, east, ve);
+			rotate(c->sky->rot, north, vn);
+			float xe = (v[1] * ve[0] - v[0] * ve[1]) / flat * k, ye = -face * ve[2] / sqrtf(flat) * k;
+			float xn = (v[1] * vn[0] - v[0] * vn[1]) / flat * k, yn = -face * vn[2] / sqrtf(flat) * k;
+			int n = DUST * minf(0.18f + 1.6f * galaxy((vf){ 0 } + e[0], (vf){ 0 } + e[1], (vf){ 0 } + e[2])[0], 1);
+			for (int i = 0; i < n; i++) {
+				uint32_t r = hash((band * 128 + cell) * 64 + i + 1);
+				float a = (r & 1023) / 1024.0f - 0.5f, b = (r >> 10 & 1023) / 1024.0f - 0.5f;
+				// Each magnitude has about 3 times more stars than the last.
+				float shine = minf(17 / sqrtf((r >> 20) / 4096.0f + 1e-3f), 90);
+				star(c, x + a * xe + b * xn, y + a * ye + b * yn, shine, (r >> 8 & 255) / 340.0f);
 			}
-			*pass |= 1u << 31;
 		}
-		first += cells;
 	}
 }
 
-// The sun and the moon go into one row of three colour planes.
-static void sun_row(float *const plane[3], int w, int y, float sx, float sy, float radius, float alt)
+// Draws the disc of the sun or the moon behind the clouds. (ax, ay) points
+// from the moon to the sun on the screen.
+static void disc(const struct canvas *c, float az, float alt, float radius, colour col, int moon, float ax, float ay)
 {
-	float gr = radius * 1.8f, dy = y - sy, high = smooth(0, 14, alt);
-	if (fabsf(dy) > gr * 5)
-		return;
-	float col[3] = { 253, 150 + 96 * high, 70 + 155 * high };
-	int a = (int)maxf(sx - gr * 5, 0), b = (int)minf(sx + gr * 5, w);
-	for (int c = 0; c < 3; c++) {
-		float *p = plane[c];
-		for (int x = a; x < b; x++) {
-			float dx = x - sx, halo = 1 / (1 + (dx * dx + dy * dy) / (gr * gr));
-			p[x] = minf(p[x] + col[c] * halo * halo * 0.5f, 253);
+	float mx = az / c->dpp - c->left, my = c->h - alt / c->dpp;
+	float ce = cosf(c->sky->elongation), se = sinf(c->sky->elongation), night = c->sky->night;
+	for (int y = maxf(my - radius - 1, 0); y < minf(my + radius + 2, c->h); y++)
+		for (int x = maxf(mx - radius - 1, 0); x < minf(mx + radius + 2, c->w); x++) {
+			bytes *p = c->px + (size_t)y * c->w + x;
+			float u = (x - mx) / radius, v = (y - my) / radius, r2 = u * u + v * v;
+			float cover = clampf((1 - sqrtf(r2)) * radius + 0.5f, 0, 1), shade = 1;
+			if (moon) {
+				// The disc is a lit sphere: z points at the viewer.
+				float z = sqrtf(maxf(0, 1 - r2)), day = smooth(-0.1f, 0.15f, (u * ax + v * ay) * se - z * ce);
+				float seas = 1 - 0.35f * smooth(-0.1f, 0.3f, noise((vf){ 0 } + u * 1.7f + 5, (vf){ 0 } + v * 1.7f + 9, 0)[0]);
+				shade = day * seas * (0.7f + 0.3f * z) * (0.5f + 0.5f * night) + (1 - day) * 0.05f * night;
+			}
+			colour under = __builtin_convertvector(*p, colour);
+			under += (col - under) * cover * shade * (under[3] / 253);
+			under[3] = (*p)[3] * (1 - cover); // no star shines through
+			*p = __builtin_convertvector(under, bytes);
 		}
-	}
-	if (fabsf(dy) > radius + 1)
-		return;
-	a = (int)maxf(sx - radius - 1, 0);
-	b = (int)minf(sx + radius + 2, w);
-	for (int x = a; x < b; x++) {
-		float dx = x - sx, cover = clampf(radius - sqrtf(dx * dx + dy * dy) + 0.5f, 0, 1);
-		for (int c = 0; c < 3; c++)
-			plane[c][x] += (maxf(plane[c][x], 253 - (253 - col[c]) * 0.25f) - plane[c][x]) * cover;
-	}
 }
 
-// (ax, ay) points from the moon to the sun on the screen.
-static void moon_row(float *const plane[3], int w, int y, float mx, float my, float radius, float ax, float ay,
-                     float elongation, float night)
+// A quadratic B-spline through the levels of three nodes, so that the grid
+// leaves no creases. f counts eighths of a cell. All sums fit in 16 bits.
+static inline vs bend(vs a, vs b, vs c, vs f)
 {
-	static const float col[3] = { 240, 235, 220 }, halo_col[3] = { 0.8f, 0.9f, 1 };
-	float gr = radius * 2.2f, dy = y - my;
-	if (fabsf(dy) > gr * 5)
-		return;
-	float glow = 60 * (1 - cosf(elongation)) / 2 * (0.3f + 0.7f * night);
-	int a = (int)maxf(mx - gr * 5, 0), b = (int)minf(mx + gr * 5, w);
-	for (int c = 0; c < 3; c++) {
-		float *p = plane[c];
-		for (int x = a; x < b; x++) {
-			float dx = x - mx, halo = 1 / (1 + (dx * dx + dy * dy) / (gr * gr));
-			p[x] = minf(p[x] + halo_col[c] * glow * halo * halo, 253);
-		}
-	}
-	if (fabsf(dy) > radius + 1)
-		return;
-	a = (int)maxf(mx - radius - 1, 0);
-	b = (int)minf(mx + radius + 2, w);
-	for (int x = a; x < b; x++) {
-		float dx = x - mx, cover = clampf(radius - sqrtf(dx * dx + dy * dy) + 0.5f, 0, 1);
-		if (cover <= 0)
-			continue;
-		// The disc is a lit sphere: z points at the viewer.
-		float u = dx / radius, v = dy / radius, z = sqrtf(maxf(0, 1 - u * u - v * v));
-		float day = smooth(-0.1f, 0.1f, (u * ax + v * ay) * sinf(elongation) - z * cosf(elongation));
-		float seas = 1 - 0.25f * smooth(0.4f, 0.7f, noise(u * 1.7f + 5, v * 1.7f + 9, 0));
-		float shade = day * seas * (0.7f + 0.3f * z) * (0.5f + 0.5f * night) + (1 - day) * 0.04f * night;
-		for (int c = 0; c < 3; c++)
-			plane[c][x] += (col[c] - plane[c][x]) * cover * shade;
-	}
+	vs p = (a * (8 - f) + b * (8 + f)) >> 2, q = (b * (16 - f) + c * f) >> 2;
+	return (p * (8 - f) + q * f) >> 5;
 }
 
-// Draws the frame for time t into w*h XRGB pixels. x0 is the logical x of the
-// left edge, counted from the centre of the desktop. step is logical pixels
-// per pixel and deg is degrees per logical pixel. Because all monitors share
-// these units, the picture continues across them.
-static void render(uint32_t *px, int w, int h, double x0, double step, double deg, double t)
+// Draws the frame for time t into w*h pixels. x0 is the logical x of the left
+// edge, counted from the centre of the desktop. step is logical pixels per
+// pixel and deg is degrees per logical pixel. Because all monitors share these
+// units, the picture continues across them.
+static void render(bytes *px, int w, int h, double x0, double step, double deg, double t)
 {
 	// White noise minus its 3x3 mean: fine grain with a deviation of half a
-	// level, which hides 8-bit steps without a pattern along them. The 0.5
-	// makes the truncation below round.
-	static float dither[DITHER][DITHER], spline[3][CELL];
-	if (dither[0][0] == 0) {
-		for (int i = 0; i < CELL; i++) {
-			float f = (float)i / CELL;
-			spline[0][i] = (1 - f) * (1 - f) / 2;
-			spline[1][i] = (1 + 2 * f - 2 * f * f) / 2;
-			spline[2][i] = f * f / 2;
+	// level, which hides 8-bit steps. The four channels share it, so it has no
+	// colour. The 0.5 makes the truncation to bytes round.
+	static vs dither[DITHER][DITHER / 4];
+	if (dither[0][0][0] == 0)
+		for (int i = 0; i < DITHER * DITHER * 4; i++) {
+			int x = i / 4 % DITHER, y = i / 4 / DITHER;
+			float mean = 0, mid = hash((y + 1) % DITHER * DITHER + (x + 1) % DITHER + 1) * 0x1p-32f;
+			for (int j = 0; j < 9; j++)
+				mean += hash((y + j / 3) % DITHER * DITHER + (x + j % 3) % DITHER + 1) * 0x1p-32f / 9;
+			dither[y][x / 4][i % 16] = (int)(256 * (0.5f + 1.84f * (mid - mean)));
 		}
-		for (int y = 0; y < DITHER; y++)
-			for (int x = 0; x < DITHER; x++) {
-				float mean = 0;
-				for (int i = 0; i < 9; i++)
-					mean += lattice((x + i % 3) % DITHER, (y + i / 3) % DITHER, 0) / 9;
-				dither[y][x] = 0.5f + 1.84f * (lattice((x + 1) % DITHER, (y + 1) % DITHER, 0) - mean);
-			}
+
+	struct sky s;
+	light_at(t, &s);
+	struct canvas c = { px, w, h, x0 / step, step * deg, &s };
+
+	// The sky and the clouds run on a coarse grid and the per-pixel pass
+	// interpolates. A node is in the middle of its cell. Only three rows exist
+	// at a time. The first LANES nodes are left of the frame, because the
+	// spline and the slope of a cloud need neighbours.
+	int n = (w / CELL_W + 2 + LANES - 1) / LANES + 1, wide = 2 * n * LANES;
+	vf *mem = aligned_alloc(sizeof(vf), (10 * n + 3 * wide) * sizeof(vf));
+	memset(mem, 0, 8 * n * sizeof(vf));
+	struct grid g = { n, mem, mem + n, mem + 2 * n, mem + 3 * n, mem + 4 * n, mem + 5 * n, mem + 6 * n, mem + 7 * n };
+	int64_t *node = (int64_t *)(mem + 8 * n) + LANES;
+	vs *last = (vs *)(mem + 10 * n), *row = last + wide, *next = row + wide;
+	for (int i = 0; i < n * LANES; i++) {
+		float az = (c.left + (i - LANES + 0.5f) * CELL_W) * c.dpp, sun = remainderf(az - s.sun_az, 360), moon = remainderf(az - s.moon_az, 360);
+		((float *)g.sine)[i] = sinf(az / DEG);
+		((float *)g.cosine)[i] = cosf(az / DEG);
+		((float *)g.sun2)[i] = sun * sun;
+		((float *)g.moon2)[i] = moon * moon;
+		((float *)g.across)[i] = -sinf(sun / DEG);
+		((float *)g.along)[i] = cosf(sun / DEG);
 	}
+	g.drift = fmod(t / 2400, 1024);
+	g.gap = 0.16f + 0.06f * s.night - 0.3f * noise((vf){ 0 } + (float)fmod(t / 14400, 256), (vf){ 0 } + 3.5f, 0)[0];
+	g.turn = (int64_t)(t * (0x1p32 / 14400));
 
-	struct light l;
-	light_at(t, &l);
-	float left = x0 / step, hor = h, dpp = step * deg;
-
-	// The sky has no detail below CELL pixels. Its colour and the clouds run
-	// on a coarse grid and the per-pixel pass interpolates. The grid has one
-	// extra node before the frame: node (1, 1) is pixel (0, 0). A row has
-	// half a cell of padding on each side, so that every cell is whole.
-	int gw = w / CELL + 4, gh = h / CELL + 4, wp = w + 2 * CELL;
-	float *grid = malloc((size_t)gw * gh * 3 * sizeof *grid);
-	float *cloud = malloc((size_t)gw * gh * sizeof *cloud);
-	float *edge = malloc((size_t)gw * 3 * sizeof *edge);
-	float *row = malloc((size_t)wp * 3 * sizeof *row);
-	float *deck = malloc((size_t)gw * 3 * sizeof *deck), *veil = deck + 2 * gw; // deck x, deck y, veil
-	struct heading *col = malloc(gw * sizeof *col);
-	float *plane[3] = { row + CELL / 2, row + CELL / 2 + wp, row + CELL / 2 + 2 * wp };
-
-	// The clouds lie on a flat deck and shrink toward the horizon.
-	for (int gx = 0; gx < gw; gx++) {
-		float az = (left + (gx - 1) * CELL) * dpp;
-		col[gx] = (struct heading){ az, sinf(az / DEG), cosf(az / DEG) };
-	}
-	float gap = 0.72f - 0.3f * noise(t / 14400.0, 3, 0);
-	for (int gy = 0; gy < gh; gy++) {
-		struct height lev = height_at((hor - (gy - 1) * CELL) * dpp);
-		float far = lev.cos / (maxf(lev.sin, 0) + 0.12f), rise = smooth(0, 7, lev.alt);
-		for (int gx = 0; gx < gw; gx++) {
-			deck[gx] = far * col[gx].sin * 3;
-			deck[gw + gx] = far * col[gx].cos * 3;
+	const vs far = { 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3 };
+	for (int y = -3 * CELL_H; y < h; y += CELL_H) {
+		sky_row(&s, &g, (h - y - 1.5f * CELL_H) * c.dpp, h * c.dpp, CELL_W * c.dpp, (vl *)(mem + 8 * n));
+		vs *done = last;
+		last = row;
+		row = next;
+		next = done;
+		for (int i = 0; i * CELL_W < w; i++) {
+			vs a = (vs)((vl){ 0 } + node[i - 1]), b = (vs)((vl){ 0 } + node[i]), c = (vs)((vl){ 0 } + node[i + 1]);
+			next[2 * i] = bend(a, b, c, far);
+			next[2 * i + 1] = bend(a, b, c, far + 4);
 		}
-		fbm_row(gw, deck, deck + gw, t / 2400.0, t / DRIFT_S, veil);
-		float *o = grid + (size_t)gy * gw * 3;
-		for (int gx = 0; gx < gw; gx++) {
-			float lin[3], lobe = sky_colour(&l, &col[gx], &lev, lin);
-			// Thin at night, so that the stars show.
-			float cover = (0.65f - 0.4f * l.night) * smooth(gap, gap + 0.3f, veil[gx]) * rise;
-			float thick = 1 - 0.3f * smooth(gap + 0.1f, gap + 0.5f, veil[gx]);
-			for (int c = 0; c < 3; c++)
-				o[gx * 3 + c] = lin[c] + ((l.cloud[c] + l.glow[c] * lobe * 0.5f) * thick - lin[c]) * cover;
-			cloud[gy * gw + gx] = cover;
-		}
-		// encode has its own loop, so that gcc vectorises it and the loop above.
-		for (int i = 0; i < gw * 3; i++)
-			o[i] = encode(o[i]);
-	}
-
-	float sun_x = l.sunaz / dpp - left, sun_y = hor - l.sunalt / dpp;
-	float moon_az = atan2f(l.sky.moon[0], l.sky.moon[1]) * DEG, moon_alt = asinf(l.sky.moon[2]) * DEG;
-	float moon_x = moon_az / dpp - left, moon_y = hor - moon_alt / dpp, moon_r = 0.016f * h;
-	float ax = remainderf(l.sunaz - moon_az, 360), ay = moon_alt - l.sunalt, alen = sqrtf(ax * ax + ay * ay) + 1e-6f;
-
-	for (int y = 0; y < h; y++) {
-		// A quadratic B-spline over three nodes each way, so that the grid
-		// leaves no creases in the sky.
-		int gy = (y + CELL / 2) / CELL, f = (y + CELL / 2) % CELL;
-		const float *g = grid + (size_t)gy * gw * 3;
-		for (int i = 0; i < gw * 3; i++)
-			edge[i] = g[i] * spline[0][f] + g[gw * 3 + i] * spline[1][f] + g[gw * 6 + i] * spline[2][f];
-		for (int i = 0; i * CELL < w + CELL / 2; i++) {
-			const float *a = edge + i * 3;
-			for (int c = 0; c < 3; c++) {
-				float *o = row + c * wp + i * CELL;
-				for (int j = 0; j < CELL; j++)
-					o[j] = a[c] * spline[0][j] + a[c + 3] * spline[1][j] + a[c + 6] * spline[2][j];
+		for (uint16_t k = 0; k < CELL_H && y + k < h && y >= 0; k++) {
+			const uint16_t up = (CELL_H - k) * (CELL_H - k), down = k * k, mid = 2 * CELL_H * CELL_H - up - down;
+			const vs *grain = dither[(y + k) % DITHER];
+			for (int i = 0; i * 4 < w; i += 2) {
+				vs a = last[i] * up + row[i] * mid + next[i] * down + grain[i % (DITHER / 4)];
+				vs b = last[i + 1] * up + row[i + 1] * mid + next[i + 1] * down + grain[i % (DITHER / 4) + 1];
+				// The high byte of each level. The end of a row spills into
+				// the next one, which is not drawn yet.
+				*(bytes8 *)(px + (size_t)(y + k) * w + i * 4) = __builtin_shufflevector(
+					(bytes8)a, (bytes8)b, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39, 41,
+					43, 45, 47, 49, 51, 53, 55, 57, 59, 61, 63);
 			}
 		}
-		sun_row(plane, w, y, sun_x, sun_y, 0.019f * h, l.sunalt);
-		moon_row(plane, w, y, moon_x, moon_y, moon_r, ax / alen, ay / alen, l.sky.elongation, l.night);
-
-		// One dither value serves all three channels, so the grain has no
-		// colour. The sums are positive. The int cast is there because AVX2
-		// has no conversion from float to uint32_t.
-		uint32_t *out = px + (size_t)y * w;
-		for (int xs = 0; xs < w; xs += DITHER) {
-			const float *d = dither[y % DITHER], *r = plane[0] + xs, *g = plane[1] + xs, *b = plane[2] + xs;
-			int n = w - xs < DITHER ? w - xs : DITHER;
-			for (int i = 0; i < n; i++)
-				out[xs + i] = (uint32_t)(int)(r[i] + d[i]) << 16 | (uint32_t)(int)(g[i] + d[i]) << 8 | (uint32_t)(int)(b[i] + d[i]);
-		}
 	}
+	free(mem);
 
-	if (l.night > 0) {
-		struct canvas c = { px, w, h, left, hor, dpp, cloud, gw, moon_x, moon_y, moon_r, &l };
+	float ax = remainderf(s.sun_az - s.moon_az, 360), ay = s.moon_alt - s.sun_alt, len = hypotf(ax, ay) + 1e-6f;
+	float high = smooth(0, 14, s.sun_alt);
+	disc(&c, s.sun_az, s.sun_alt, 0.019f * h, (colour){ 170 + 80 * high, 236 + 16 * high, 253 }, 0, 0, 0);
+	disc(&c, s.moon_az, s.moon_alt, 0.016f * h, (colour){ 226, 240, 245 }, 1, ax / len, ay / len);
+	if (s.night > 0)
 		stars_over(&c);
-	}
-	free(col);
-	free(deck);
-	free(cloud);
-	free(row);
-	free(edge);
-	free(grid);
 }
 
 // ---------------------------------------------------------------- wayland --
@@ -620,6 +612,10 @@ struct output {
 	int32_t lw, lh;                          // configured logical size; 0 before
 	int dirty;
 };
+
+// The layer-shell tables point at the popup interface of xdg-shell, which
+// tinysky never uses.
+const struct wl_interface xdg_popup_interface;
 
 static struct wl_compositor *compositor;
 static struct wl_shm *shm;
@@ -664,11 +660,11 @@ static void try_render(struct output *o)
 		w = o->mode_h / DOWN;
 		h = o->mode_w / DOWN;
 	}
-	size_t size = (size_t)w * h * 4;
+	size_t size = (size_t)w * h * 4 + SPILL;
 	int fd = memfd_create("tinysky", MFD_CLOEXEC);
 	if (fd < 0 || ftruncate(fd, size) < 0)
 		die("memfd");
-	uint32_t *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	bytes *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (px == MAP_FAILED)
 		die("mmap");
 	// MAP_POPULATE maps a shared page read-only, so the first write to it
@@ -822,11 +818,11 @@ int main(int argc, char **argv)
 	lon = atof(argv[2]);
 	if (argc == 6) {
 		int w = atoi(argv[3]) / DOWN, h = atoi(argv[4]) / DOWN;
-		uint32_t *px = malloc((size_t)w * h * 4);
+		bytes *px = malloc((size_t)w * h * 4 + SPILL);
 		render(px, w, h, -w * DOWN / 2.0, DOWN, FOV / (w * DOWN), atof(argv[5]));
 		printf("P6 %d %d 255\n", w, h);
 		for (int i = 0; i < w * h; i++)
-			fwrite((uint8_t[]){ px[i] >> 16, px[i] >> 8, px[i] }, 1, 3, stdout);
+			fwrite((uint8_t[]){ px[i][2], px[i][1], px[i][0] }, 1, 3, stdout);
 		return 0;
 	}
 
